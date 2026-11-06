@@ -34,6 +34,7 @@ use crate::gsp::{
         GmcCommandId, //
     },
     nvkv::{
+        nvkv_words,
         Decoder,
         Encodable,
         Encoder,
@@ -137,7 +138,7 @@ impl MessageFromGsp for GspStaticInfo {
     ///   count or indexed entries exceed the supported table capacity.
     /// - `ENOMEM` if the words, decoded regions, or FIFO engine IDs cannot be allocated.
     fn read(payload: &mut MessagePayload<'_>) -> Result<Self> {
-        let words = payload.flush_into_kvvec::<u64>(GFP_KERNEL)?;
+        let words = nvkv_words(payload)?;
 
         let decoder = Decoder::new(&words, UnknownKeyPolicy::Ignore);
         let mut schema = KBox::init(GspInitResponseSchema::init(), GFP_KERNEL)?;

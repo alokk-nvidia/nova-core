@@ -20,10 +20,28 @@ use core::{
 use kernel::{
     alloc::ArrayVec,
     bitfield,
-    num::Bounded, //
+    num::Bounded,
+    prelude::*, //
 };
 
 use crate::bounded_enum;
+
+use super::cmdq::gmc::MessagePayload;
+
+/// Reads the remaining GSP payload as little-endian NVKV words.
+///
+/// # Errors
+///
+/// - `EINVAL` if the payload ends with a partial word.
+/// - `ENOMEM` if the word vector cannot be allocated.
+pub(crate) fn nvkv_words(payload: &mut MessagePayload<'_>) -> Result<KVVec<u64>> {
+    let mut words = payload.flush_into_kvvec::<u64>(GFP_KERNEL)?;
+    for word in &mut words {
+        *word = u64::from_le(*word);
+    }
+
+    Ok(words)
+}
 
 mod encode;
 pub(crate) use encode::*;

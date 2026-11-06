@@ -90,6 +90,8 @@ mod pramin;
 mod regs;
 pub(super) mod tlb;
 pub(super) mod vmm;
+#[expect(dead_code)]
+pub(crate) mod vram;
 
 /// GPU Memory Manager - owns all core MM components.
 ///
@@ -128,6 +130,16 @@ impl<'gpu> GpuMm<'gpu> {
             pramin <- new_mutex!(pramin::Pramin::new(bar, chipset, vram_region)?, "pramin"),
             tlb <- Tlb::new(bar),
         })
+    }
+
+    /// Creates an initializer for an exact byte range relative to the buddy allocator's base.
+    #[expect(dead_code)]
+    pub(crate) fn alloc_vram_range(
+        &self,
+        range: ops::Range<u64>,
+        align: Alignment,
+    ) -> impl PinInit<vram::VramBlock, Error> {
+        vram::VramBlock::new(self.buddy(), range, align)
     }
 
     /// Access the [`GpuBuddy`] allocator.

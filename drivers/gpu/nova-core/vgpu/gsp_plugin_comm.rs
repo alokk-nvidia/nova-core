@@ -230,7 +230,6 @@ impl<'pool, 'res> CommBufferRegion<'pool, 'res> {
     /// Invalidate the PTEs and release the communication mapping.
     ///
     /// Failed unmaps retain their resources and original error without retrying the operation.
-    #[expect(dead_code)]
     pub(super) fn unmap(&mut self) -> Result {
         match &self.map {
             CommMapping::Unmapped(_) => return Ok(()),

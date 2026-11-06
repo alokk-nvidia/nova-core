@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+//! vGPU firmware command operations.
+//!
+//! Sends requests, checks responses and coordinates the firmware command
+//! sequences used by instance lifecycle operations.
+
+use core::convert::Infallible;
+
+use kernel::prelude::*;
+
+use crate::{
+    gsp::{
+        cmdq::{
+            gmc::{
+                CommandToGsp,
+                MessageFromGsp,
+                MessagePayload, //
+            },
+            Cmdq,
+        },
+        nvkv::{
+            nvkv_words,
+            Decoder,
+            Schema,
+            UnknownKeyPolicy, //
+        },
+        GmcCommandId,
+        GSP_PAGE_SIZE, //
+    },
+    vgpu::{
+        fw::commands::{
+            AssignedVfVgpuType,
+            VgpuProperties,
+            VgpuPropertiesSchema, //
+        },
+        Dbdf,
+    },
+};
+
+/// Query the vGPU type assigned to a VF by its DBDF.
+pub(super) struct QueryAssignedVfVgpuType(Dbdf);
+
+#[expect(dead_code)]
+impl QueryAssignedVfVgpuType {
+    pub(super) fn new(dbdf: Dbdf) -> Self {
+        Self(dbdf)
+    }
+
+    pub(super) fn send(self, cmdq: &Cmdq<'_>) -> Result<u32> {
+        let reply = cmdq.send_gmc_command(self, |_| Ok(()))?.map_err(|_| EIO)?;
+
+        Ok(reply.vgpu_type_id)
+    }
+}
+
+impl CommandToGsp for QueryAssignedVfVgpuType {
+    const COMMAND: GmcCommandId = GmcCommandId::QueryAssignedVfVgpuType;
+    type Command = u64;
+    type Reply = AssignedVfVgpuType;
+    const MAX_REPLY_SIZE: u32 = cv!(size_of::<AssignedVfVgpuType>());
+    type InitError = Infallible;
+
+    fn init(&self) -> impl Init<Self::Command, Self::InitError> {
+        u64::from(self.0.into_raw()).to_le()
+    }
+}
+
+impl MessageFromGsp for AssignedVfVgpuType {
+    type InitError = Error;
+
+    fn read(payload: &mut MessagePayload<'_>) -> Result<Self, Self::InitError> {
+        payload.read()
+    }
+}
+
+/// Query and decode the firmware properties of one vGPU type.
+pub(super) struct QueryVgpuProperties(u32);
+
+#[expect(dead_code)]
+impl QueryVgpuProperties {
+    pub(super) fn new(type_id: u32) -> Self {
+        Self(type_id)
+    }
+
+    pub(super) fn send(self, cmdq: &Cmdq<'_>) -> Result<KBox<VgpuProperties>> {
+        let type_id = self.0;
+        let properties = cmdq.send_gmc_command(self, |_| Ok(()))?.map_err(|_| EIO)?;
+
+        if properties.type_id != type_id || properties.max_instance == 0 {
+            Err(EINVAL)
+        } else {
+            Ok(properties)
+        }
+    }
+}
+
+impl CommandToGsp for QueryVgpuProperties {
+    const COMMAND: GmcCommandId = GmcCommandId::QueryVgpuProperties;
+    type Command = u32;
+    type Reply = KBox<VgpuProperties>;
+    /// The reply is NVKV-encoded and varies in length.
+    const MAX_REPLY_SIZE: u32 = cv!(GSP_PAGE_SIZE);
+    type InitError = Infallible;
+
+    fn init(&self) -> impl Init<Self::Command, Self::InitError> {
+        self.0.to_le()
+    }
+}
+
+impl MessageFromGsp for KBox<VgpuProperties> {
+    type InitError = Error;
+
+    fn read(payload: &mut MessagePayload<'_>) -> Result<Self, Self::InitError> {
+        let bytes = payload.flush_into_kvec(GFP_KERNEL)?;
+        let words = nvkv_words(&bytes, &[])?;
+        let decoder = Decoder::new(&words, UnknownKeyPolicy::Ignore);
+        let mut schema = KBox::init(VgpuPropertiesSchema::init(), GFP_KERNEL)?;
+        let properties = KBox::try_init(decoder.decode(&mut *schema)?, GFP_KERNEL)?;
+
+        Ok(properties)
+    }
+}

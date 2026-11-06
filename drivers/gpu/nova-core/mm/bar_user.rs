@@ -10,8 +10,10 @@ use kernel::{
         Mmio, //
     },
     new_mutex,
+    num::casts::FromSafeCast,
     prelude::*,
-    sync::Mutex, //
+    sync::Mutex,
+    types::ScopeGuard, //
 };
 
 use crate::{
@@ -22,6 +24,7 @@ use crate::{
             MappedRange,
             Vmm, //
         },
+        vram::VramRegion,
         GpuMm,
         Pfn,
         Vfn,
@@ -168,6 +171,110 @@ impl Drop for BarUserAccess<'_> {
         }
         // The inner `MappedRange`'s own `MustUnmapGuard` will also fire,
         // identifying the leaked VA range.
+    }
+}
+
+/// Resources required to access and tear down one BAR1 mapping.
+struct BarMappingResources<'res, 'reg> {
+    access: BarUserAccess<'res>,
+    mm: &'res Mutex<GpuMm<'res>>,
+    region: VramRegion<'reg>,
+}
+
+/// A live BAR mapping that borrows its backing VRAM allocation.
+///
+/// The resource borrow and the backing allocation's borrow are independent. Dropping a live
+/// mapping attempts to unmap it and may sleep. Use [`Self::unmap`] to handle errors explicitly.
+#[must_use]
+pub(crate) struct BarMapping<'res, 'reg> {
+    inner: ScopeGuard<BarMappingResources<'res, 'reg>, fn(BarMappingResources<'res, 'reg>)>,
+}
+
+/// Resources retained after a failed BAR1 unmap, with no further MMIO access or unmap attempts.
+///
+/// The owner must retain this object, and its backing allocation, until device teardown makes
+/// the stale mapping harmless. Dropping this object does not retry the failed operation.
+#[must_use]
+pub(crate) struct FailedBarUnmap<'res, 'reg> {
+    resources: BarMappingResources<'res, 'reg>,
+    error: Error,
+}
+
+#[expect(dead_code)]
+impl<'reg> FailedBarUnmap<'_, 'reg> {
+    pub(crate) fn error(&self) -> Error {
+        self.error
+    }
+
+    pub(crate) fn region(&self) -> &VramRegion<'reg> {
+        &self.resources.region
+    }
+}
+
+#[expect(dead_code)]
+impl<'res, 'reg> BarMapping<'res, 'reg> {
+    /// Maps `region`, which must start and end on a page boundary.
+    pub(crate) fn new(
+        bar_user: &'res BarUser<'res>,
+        mm: &'res Mutex<GpuMm<'res>>,
+        region: VramRegion<'reg>,
+        writable: bool,
+    ) -> Result<Self> {
+        const U64_PAGE_SIZE: u64 = cv!(PAGE_SIZE);
+
+        let range = region.range();
+        if !range.start.is_multiple_of(U64_PAGE_SIZE) || !range.end.is_multiple_of(U64_PAGE_SIZE) {
+            return Err(EINVAL);
+        }
+
+        let num_pages = usize::try_from(region.len() / U64_PAGE_SIZE).map_err(|_| EOVERFLOW)?;
+        let mut pfns = KVec::with_capacity(num_pages, GFP_KERNEL)?;
+        for page in 0..num_pages {
+            let address = u64::from_safe_cast(page)
+                .checked_mul(U64_PAGE_SIZE)
+                .and_then(|byte_offset| byte_offset.checked_add(range.start))
+                .ok_or(EOVERFLOW)?;
+            pfns.push(Pfn::from(VramAddress::from_raw(address)), GFP_KERNEL)?;
+        }
+
+        let access = bar_user.map(&mut mm.lock(), &pfns, writable)?;
+
+        Ok(Self {
+            inner: ScopeGuard::new_with_data(
+                BarMappingResources { access, mm, region },
+                Self::unmap_on_drop,
+            ),
+        })
+    }
+
+    pub(crate) fn region(&self) -> &VramRegion<'reg> {
+        &self.inner.region
+    }
+
+    /// Returns a typed MMIO view of a `T` located at the start of the mapped region.
+    ///
+    /// Returns an error if a `T` does not fit within the region or is not properly aligned.
+    pub(crate) fn view<T>(&self) -> Result<Mmio<'_, T>> {
+        // The mapping covers exactly the region, so this also checks that the `T` fits within it.
+        self.inner.access.view(0)
+    }
+
+    /// Consumes the live mapping, returning its region only after unmapping succeeds.
+    ///
+    /// On failure the returned object retains the resources, prohibits further MMIO access,
+    /// and prevents automatic cleanup from retrying the operation.
+    pub(crate) fn unmap(self) -> Result<VramRegion<'reg>, FailedBarUnmap<'res, 'reg>> {
+        let mut resources = self.inner.dismiss();
+        match resources.access.unmap(&mut resources.mm.lock()) {
+            Ok(()) => Ok(resources.region),
+            Err(error) => Err(FailedBarUnmap { resources, error }),
+        }
+    }
+
+    fn unmap_on_drop(mut resources: BarMappingResources<'res, 'reg>) {
+        if let Err(error) = resources.access.unmap(&mut resources.mm.lock()) {
+            kernel::pr_err!("failed to unmap BAR1 region: {:?}\n", error);
+        }
     }
 }
 

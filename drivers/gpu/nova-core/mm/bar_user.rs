@@ -205,7 +205,6 @@ pub(crate) struct FailedBarUnmap<'res, 'reg> {
     error: Error,
 }
 
-#[expect(dead_code)]
 impl<'reg> FailedBarUnmap<'_, 'reg> {
     pub(crate) fn error(&self) -> Error {
         self.error

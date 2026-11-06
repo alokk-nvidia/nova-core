@@ -370,7 +370,6 @@ impl MessageFromGsp for ScrubGuestFbResponse {
 }
 
 /// Whether a failed allocation may still have transferred CHID ownership to firmware.
-#[expect(dead_code)]
 pub(super) enum CeUtilsAllocError {
     /// The request failed before publication or firmware explicitly rejected it.
     NotOwned(Error),
@@ -379,7 +378,6 @@ pub(super) enum CeUtilsAllocError {
 }
 
 /// Allocate a CeUtils channel and validate its semaphore description.
-#[expect(dead_code)]
 pub(super) fn alloc_ceutils(
     dev: &device::Device,
     cmdq: &Cmdq<'_>,
@@ -425,7 +423,6 @@ pub(super) fn alloc_ceutils(
 }
 
 /// Release a CeUtils allocation, including one whose allocation reply was lost.
-#[expect(dead_code)]
 pub(super) fn free_ceutils(dev: &device::Device, cmdq: &Cmdq<'_>, gfid: Gfid) -> Result {
     dev_dbg!(dev, "free CeUtils: gfid={}\n", gfid.get());
 
@@ -433,15 +430,30 @@ pub(super) fn free_ceutils(dev: &device::Device, cmdq: &Cmdq<'_>, gfid: Gfid) ->
         .map_err(|_| EIO)
 }
 
+/// Whether an initial scrub failure permits rolling back the instance.
+pub(super) enum CeUtilsScrubError {
+    /// No scrub is outstanding and the semaphore mapping can be released.
+    SafeToRelease(Error),
+    /// A scrub may be outstanding or the semaphore mapping may still be live.
+    MustRetain(Error),
+}
+
+impl From<CeUtilsScrubError> for Error {
+    fn from(error: CeUtilsScrubError) -> Self {
+        match error {
+            CeUtilsScrubError::SafeToRelease(error) | CeUtilsScrubError::MustRetain(error) => error,
+        }
+    }
+}
+
 /// Submit an asynchronous guest FB scrub and return its work identifier.
-#[expect(dead_code)]
 pub(super) fn submit_ceutils_scrub(
     dev: &device::Device,
     cmdq: &Cmdq<'_>,
     gfid: Gfid,
     fb_offset: u64,
     fb_size: u64,
-) -> Result<u32> {
+) -> Result<u32, CeUtilsScrubError> {
     let request = ScrubGuestFbRequest {
         gfid: u32::from(gfid.get()).to_le(),
         reserved: 0,
@@ -458,8 +470,13 @@ pub(super) fn submit_ceutils_scrub(
     );
 
     let response = cmdq
-        .send_gmc_command(request, |_| Ok(()))?
-        .map_err(|_| EIO)?;
+        .send_gmc_command_with_error_stage(request, |_| Ok(()))
+        .map_err(|error| match error {
+            GmcSendError::NotSent(error) => CeUtilsScrubError::SafeToRelease(error),
+            GmcSendError::ReplyFailed(error) => CeUtilsScrubError::MustRetain(error),
+        })?
+        .map_err(|_| CeUtilsScrubError::MustRetain(EIO))?;
 
-    u32::try_from(u64::from_le(response.work_id)).map_err(|_| EOVERFLOW)
+    u32::try_from(u64::from_le(response.work_id))
+        .map_err(|_| CeUtilsScrubError::MustRetain(EOVERFLOW))
 }

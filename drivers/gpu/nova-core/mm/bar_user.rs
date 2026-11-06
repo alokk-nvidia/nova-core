@@ -28,6 +28,7 @@ use crate::{
     gpu::Chipset,
     mm::{
         vmm::{
+            MapPagesError,
             MappedRange,
             Vmm, //
         },
@@ -93,8 +94,19 @@ impl<'a> BarUser<'a> {
         pfns: &[Pfn],
         writable: bool,
     ) -> Result<BarUserAccess<'_>> {
+        self.map_with_error_stage(mm, pfns, writable)
+            .map_err(Error::from)
+    }
+
+    /// Map physical pages and report whether mapping execution was attempted on failure.
+    pub(crate) fn map_with_error_stage(
+        &self,
+        mm: &GpuMm<'_>,
+        pfns: &[Pfn],
+        writable: bool,
+    ) -> Result<BarUserAccess<'_>, MapPagesError> {
         if pfns.is_empty() {
-            return Err(EINVAL);
+            return Err(MapPagesError::PrepareFailed(EINVAL));
         }
         let mut vmm = self.vmm.lock();
         let mapped = vmm.map_pages(mm, pfns, None, writable)?;

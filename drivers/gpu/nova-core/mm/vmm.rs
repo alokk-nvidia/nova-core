@@ -56,6 +56,22 @@ pub(crate) struct PreparedMapping {
     _drop_guard: MustExecuteGuard,
 }
 
+/// The stage at which a page mapping failed.
+pub(crate) enum MapPagesError {
+    /// Preparation failed before installing any live entries.
+    PrepareFailed(Error),
+    /// Execution may have installed entries before failing.
+    ExecuteFailed(Error),
+}
+
+impl From<MapPagesError> for Error {
+    fn from(error: MapPagesError) -> Self {
+        match error {
+            MapPagesError::PrepareFailed(error) | MapPagesError::ExecuteFailed(error) => error,
+        }
+    }
+}
+
 /// Result of a mapping operation -- tracks the active mapped range.
 ///
 /// Returned by [`Vmm::execute_map()`] and [`Vmm::map_pages()`].
@@ -304,9 +320,9 @@ impl Vmm {
         pfns: &[Pfn],
         va_range: Option<Range<u64>>,
         writable: bool,
-    ) -> Result<MappedRange> {
+    ) -> Result<MappedRange, MapPagesError> {
         if pfns.is_empty() {
-            return Err(EINVAL);
+            return Err(MapPagesError::PrepareFailed(EINVAL));
         }
 
         // Check if provided VA range is sufficient (if provided).
@@ -314,16 +330,22 @@ impl Vmm {
             let required: u64 = pfns
                 .len()
                 .checked_mul(PAGE_SIZE)
-                .ok_or(EOVERFLOW)?
+                .ok_or(MapPagesError::PrepareFailed(EOVERFLOW))?
                 .into_safe_cast();
-            let available = range.end.checked_sub(range.start).ok_or(EINVAL)?;
+            let available = range
+                .end
+                .checked_sub(range.start)
+                .ok_or(MapPagesError::PrepareFailed(EINVAL))?;
             if available < required {
-                return Err(EINVAL);
+                return Err(MapPagesError::PrepareFailed(EINVAL));
             }
         }
 
-        let prepared = self.prepare_map(mm, pfns.len(), va_range)?;
+        let prepared = self
+            .prepare_map(mm, pfns.len(), va_range)
+            .map_err(MapPagesError::PrepareFailed)?;
         self.execute_map(mm, prepared, pfns, writable)
+            .map_err(MapPagesError::ExecuteFailed)
     }
 
     /// Unmap all pages in a [`MappedRange`] with a single TLB flush.

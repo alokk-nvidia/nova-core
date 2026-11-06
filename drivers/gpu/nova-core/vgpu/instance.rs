@@ -31,13 +31,16 @@ use crate::{
 
 use super::{
     commands::{
+        free_ceutils,
         negotiate_plugin_version,
         send_bootload,
         send_cleanup,
         send_plugin_config,
         send_shutdown,
         set_plugin_bme,
-        BootloadError, //
+        BootloadError,
+        CeUtilsAllocError,
+        CeUtilsScrubError, //
     },
     fw::commands::{
         encode_plugin_config_params,
@@ -48,6 +51,7 @@ use super::{
     },
     gsp_plugin_comm::CommBufferRegion,
     gsp_plugin_rpc::PluginRpc,
+    scrubber::CeUtils,
     vram::{
         VgpuVramLayout,
         VgpuVramSlot,
@@ -156,12 +160,44 @@ struct VgpuInstance<'block, 'res> {
     // Unmap the communication region before returning its slot and channel IDs.
     vram_slot: VgpuVramSlot<'block>,
     chids: ChannelIdReservation<'res>,
+    ceutils: Option<CeUtils>,
     needs_teardown: bool,
     /// An uncertain or failed operation retains resources until device removal.
     failure: Option<Error>,
 }
 
 impl<'res> VgpuInstance<'_, 'res> {
+    fn initialize(&mut self, vgpu: &VgpuManagerInner<'res>) -> Result {
+        let ceutils_chid =
+            u32::try_from(self.chids.end.checked_sub(1).ok_or(EINVAL)?).map_err(|_| EOVERFLOW)?;
+        let ceutils = match CeUtils::allocate(vgpu.dev, vgpu.cmdq, self.gfid, ceutils_chid) {
+            Ok(ceutils) => ceutils,
+            Err(CeUtilsAllocError::NotOwned(error)) => return Err(error),
+            Err(CeUtilsAllocError::MayOwn(error)) => {
+                self.failure = Some(error);
+                dev_err!(vgpu.dev, "CeUtils allocation failed: {:?}\n", error);
+                return Err(error);
+            }
+        };
+
+        let result = ceutils.scrub_guest_fb(
+            vgpu.dev,
+            vgpu.cmdq,
+            vgpu.bar_user,
+            vgpu.mm,
+            &self.vram_slot.fbmem,
+        );
+        self.ceutils = Some(ceutils);
+        match result {
+            Ok(()) => Ok(()),
+            Err(CeUtilsScrubError::SafeToRelease(error)) => Err(error),
+            Err(CeUtilsScrubError::MustRetain(error)) => {
+                self.failure = Some(error);
+                Err(error)
+            }
+        }
+    }
+
     fn activate(&mut self, vgpu: &VgpuManagerInner<'res>) -> Result {
         let dev = vgpu.dev;
         self.bootload(dev, vgpu.cmdq, vgpu.fifo_engine_list)?;
@@ -180,7 +216,20 @@ impl<'res> VgpuInstance<'_, 'res> {
         }
         let result = (|| {
             self.shutdown(vgpu.dev, vgpu.cmdq)?;
-
+            if let Some(ceutils) = self.ceutils.as_ref() {
+                // Scrub on teardown if the plugin may have used the framebuffer.
+                if self.needs_teardown {
+                    ceutils.scrub_guest_fb(
+                        vgpu.dev,
+                        vgpu.cmdq,
+                        vgpu.bar_user,
+                        vgpu.mm,
+                        &self.vram_slot.fbmem,
+                    )?;
+                }
+                free_ceutils(vgpu.dev, vgpu.cmdq, self.gfid)?;
+                self.ceutils = None;
+            }
             if self.needs_teardown {
                 send_cleanup(vgpu.dev, vgpu.cmdq, self.gfid)?;
                 self.needs_teardown = false;
@@ -191,6 +240,12 @@ impl<'res> VgpuInstance<'_, 'res> {
             self.failure = Some(error);
         }
         result
+    }
+
+    /// Returns the channel count available to the vGPU, excluding the CeUtils ID.
+    fn guest_channel_count(&self) -> Result<u32> {
+        let count = self.chids.len().checked_sub(1).ok_or(EINVAL)?;
+        u32::try_from(count).map_err(|_| EOVERFLOW)
     }
 
     /// Bootload the GSP vGPU plugin and wait for its BAR1 ready indication.
@@ -209,7 +264,7 @@ impl<'res> VgpuInstance<'_, 'res> {
             gfid: u32::from(self.gfid.get()),
             vgpu_type: self.vgpu_type.vgpu_type_id,
             vm_pid: self.vm_pid,
-            num_channels: u32::try_from(self.chids.len()).map_err(|_| EOVERFLOW)?,
+            num_channels: self.guest_channel_count()?,
             num_plugin_channels: self.num_plugin_channels,
             channel_mapping: &channel_mapping(
                 fifo_engine_list,
@@ -247,7 +302,7 @@ impl<'res> VgpuInstance<'_, 'res> {
             self.dbdf,
             self.vgpu_type.vgpu_type_id,
             self.vm_pid,
-            u32::try_from(self.chids.len()).map_err(|_| EOVERFLOW)?,
+            self.guest_channel_count()?,
             self.num_plugin_channels,
         )?;
 
@@ -420,6 +475,9 @@ impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
             .map(usize::from_safe_cast)
             .and_then(NonZeroUsize::new)
             .ok_or(EINVAL)?;
+        if channels_per_instance <= cv!(1) {
+            return Err(EINVAL);
+        }
         let chids = vgpu
             .chid_pool
             .reserve_ids(channels_per_instance, Alignment::SZ_1)?;
@@ -436,6 +494,7 @@ impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
             plugin_rpc: PluginRpc::new(comm, vgpu.bar, gfid),
             vram_slot,
             chids,
+            ceutils: None,
             needs_teardown: false,
             failure: None,
         })
@@ -485,7 +544,9 @@ impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
         self.instances.reserve(1, GFP_KERNEL)?;
 
         let mut instance = self.allocate_instance(vgpu, info)?;
-        let result = instance.activate(vgpu);
+        let result = instance
+            .initialize(vgpu)
+            .and_then(|()| instance.activate(vgpu));
 
         if result.is_err() {
             match instance.teardown(vgpu) {

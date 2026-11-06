@@ -33,6 +33,7 @@ use super::{
     commands::{
         free_ceutils,
         negotiate_plugin_version,
+        reset_plugin,
         send_bootload,
         send_cleanup,
         send_plugin_config,
@@ -56,6 +57,7 @@ use super::{
         VgpuVramSlotPool, //
     },
     Dbdf,
+    VgpuManager,
     VgpuManagerInner, //
 };
 
@@ -112,7 +114,6 @@ pub(super) struct Gfid(NonZero<u16>);
 
 impl Gfid {
     /// Validates an external GFID for a device supporting `total_vfs` VFs.
-    #[expect(dead_code)]
     pub(super) fn new(gfid: u32, total_vfs: NonZero<u16>) -> Result<Self> {
         let gfid = u16::try_from(gfid).map_err(|_| EINVAL)?;
         let gfid = NonZero::new(gfid).ok_or(EINVAL)?;
@@ -160,6 +161,7 @@ struct VgpuInstance<'block, 'res> {
     vram_slot: VgpuVramSlot<'block>,
     chids: ChannelIdReservation<'res>,
     ceutils: Option<CeUtils>,
+    active: bool,
     needs_teardown: bool,
     /// An uncertain or failed operation retains resources until device removal.
     failure: Option<Error>,
@@ -202,6 +204,7 @@ impl<'res> VgpuInstance<'_, 'res> {
         self.configure_plugin(dev)?;
         set_plugin_bme(dev, &mut self.plugin_rpc, true)?;
 
+        self.active = true;
         Ok(())
     }
 
@@ -301,6 +304,7 @@ impl<'res> VgpuInstance<'_, 'res> {
             send_shutdown(dev, cmdq, self.gfid)?;
             dev_dbg!(dev, "shutdown: gfid={} stopped\n", self.gfid.get());
         }
+        self.active = false;
         Ok(())
     }
 }
@@ -313,7 +317,6 @@ pub(super) struct InstanceInfo {
     vm_pid: u32,
 }
 
-#[expect(dead_code)]
 impl InstanceInfo {
     pub(super) fn new(gfid: Gfid, dbdf: Dbdf, properties: &VgpuProperties, vm_pid: u32) -> Self {
         Self {
@@ -353,7 +356,6 @@ impl<'a> VgpuInstancePool<'a> {
     }
 }
 
-#[expect(dead_code)]
 impl<'a> VgpuInstances<'a> {
     pub(super) const fn new() -> Self {
         Self { pool: None }
@@ -400,6 +402,14 @@ impl<'a> VgpuInstances<'a> {
             .ok_or(ENOENT)?
             .as_mut()
             .with_project(|this| this.registry.destroy_instance(vgpu, gfid))
+    }
+
+    fn reset_instance(&mut self, vgpu: &VgpuManagerInner<'a>, gfid: Gfid) -> Result {
+        self.pool
+            .as_mut()
+            .ok_or(ENOENT)?
+            .as_mut()
+            .with_project(|this| this.registry.reset_instance(vgpu, gfid))
     }
 
     pub(super) fn release_all(&mut self, vgpu: &VgpuManagerInner<'a>) {
@@ -481,6 +491,7 @@ impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
             vram_slot,
             chids,
             ceutils: None,
+            active: false,
             needs_teardown: false,
             failure: None,
         })
@@ -554,11 +565,60 @@ impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
 
         result
     }
+
+    fn reset_instance(&mut self, vgpu: &VgpuManagerInner<'res>, gfid: Gfid) -> Result {
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.gfid == gfid)
+            .ok_or(ENOENT)?;
+        if instance.failure.is_some() || !instance.active {
+            return Err(EBUSY);
+        }
+
+        let result = (|| {
+            reset_plugin(vgpu.dev, &mut instance.plugin_rpc)?;
+            instance.ceutils.as_ref().ok_or(EINVAL)?.scrub_guest_fb(
+                vgpu.dev,
+                vgpu.cmdq,
+                vgpu.bar_user,
+                vgpu.mm,
+                &instance.vram_slot.fbmem,
+            )
+        })();
+        if let Err(error) = result {
+            instance.failure = Some(error);
+            instance.active = false;
+        }
+        result
+    }
+}
+
+impl VgpuManager<'_> {
+    /// Allocate, register, and activate a vGPU instance.
+    pub(super) fn create_instance(&self, info: InstanceInfo) -> Result {
+        self.with_inner(|inner| inner.create_instance(info))
+    }
+
+    pub(super) fn close_instance(&self, gfid: Gfid) -> Result {
+        self.with_inner(|inner| inner.close_instance(gfid))
+    }
+
+    pub(super) fn reset_instance(&self, gfid: Gfid) -> Result {
+        self.with_inner(|inner| inner.reset_instance(gfid))
+    }
 }
 
 impl VgpuManagerInner<'_> {
-    #[expect(dead_code)]
     fn create_instance(&self, info: InstanceInfo) -> Result {
         self.instances.lock().create_instance(self, info)
+    }
+
+    fn close_instance(&self, gfid: Gfid) -> Result {
+        self.instances.lock().destroy_instance(self, gfid)
+    }
+
+    fn reset_instance(&self, gfid: Gfid) -> Result {
+        self.instances.lock().reset_instance(self, gfid)
     }
 }

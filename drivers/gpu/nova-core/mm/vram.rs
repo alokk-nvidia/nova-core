@@ -116,7 +116,6 @@ pub(crate) struct VramRegion<'a> {
     range: Range<u64>,
 }
 
-#[expect(dead_code)]
 impl VramRegion<'_> {
     /// Returns the range covered by this region.
     pub(crate) const fn range(&self) -> &Range<u64> {

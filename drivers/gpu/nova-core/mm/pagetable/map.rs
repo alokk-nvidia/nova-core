@@ -79,9 +79,10 @@ impl<M: MmuConfig> PtMapInner<M> {
 
     /// Allocate and zero a physical page table page.
     fn alloc_and_zero_page(mm: &GpuMm<'_>, level: PageTableLevel) -> Result<PreparedPtPage> {
+        // Prefer high VRAM to reduce conflicts with vGPU slot pools at the buddy base.
         let blocks = KBox::pin_init(
             mm.buddy().alloc_blocks(
-                GpuBuddyAllocMode::Simple,
+                GpuBuddyAllocMode::TopDown,
                 SZ_4K.into_safe_cast(),
                 Alignment::SZ_4K,
                 GpuBuddyAllocFlags::default(),

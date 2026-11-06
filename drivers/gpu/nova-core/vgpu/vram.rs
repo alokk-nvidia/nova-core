@@ -37,7 +37,6 @@ pub(super) struct VgpuVramLayout {
     fb_align: Alignment,
 }
 
-#[expect(dead_code)]
 impl VgpuVramLayout {
     pub(super) fn new(
         type_id: u32,

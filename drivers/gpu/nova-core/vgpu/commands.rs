@@ -67,7 +67,6 @@ use crate::{
 /// Query the vGPU type assigned to a VF by its DBDF.
 pub(super) struct QueryAssignedVfVgpuType(Dbdf);
 
-#[expect(dead_code)]
 impl QueryAssignedVfVgpuType {
     pub(super) fn new(dbdf: Dbdf) -> Self {
         Self(dbdf)
@@ -103,7 +102,6 @@ impl MessageFromGsp for AssignedVfVgpuType {
 /// Query and decode the firmware properties of one vGPU type.
 pub(super) struct QueryVgpuProperties(u32);
 
-#[expect(dead_code)]
 impl QueryVgpuProperties {
     pub(super) fn new(type_id: u32) -> Self {
         Self(type_id)
@@ -312,6 +310,14 @@ pub(super) fn set_plugin_bme(
 ) -> Result {
     let bme = encode_plugin_set_bme(enable)?;
     rpc.rpc_call_nvkv(dev, RpcMessage::UpdateBmeState, &bme)
+}
+
+/// Reset an active GSP plugin.
+pub(super) fn reset_plugin(
+    dev: &device::Device<device::Bound>,
+    rpc: &mut PluginRpc<'_, '_>,
+) -> Result {
+    rpc.rpc_call(dev, RpcMessage::Reset, &[])
 }
 
 impl CommandToGsp for AllocCeutilsRequest {

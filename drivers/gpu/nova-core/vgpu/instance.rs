@@ -9,15 +9,21 @@ use core::num::{
 use kernel::{
     device,
     io::poll::read_poll_timeout,
+    new_mutex,
     num::casts::FromSafeCast,
     prelude::*,
     ptr::Alignment,
     sizes::SizeConstants,
+    sync::{
+        Arc,
+        Mutex, //
+    },
     time::{
         Delta,
         Instant,
         Monotonic, //
-    }, //
+    },
+    types::ScopeGuard, //
 };
 
 use crate::{
@@ -33,6 +39,7 @@ use super::{
     commands::{
         free_ceutils,
         negotiate_plugin_version,
+        reset_plugin,
         send_bootload,
         send_cleanup,
         send_plugin_config,
@@ -58,6 +65,7 @@ use super::{
         VgpuVramSlotPool, //
     },
     Dbdf,
+    VgpuManager,
     VgpuManagerInner, //
 };
 
@@ -113,7 +121,6 @@ pub(super) struct Gfid(NonZero<u16>);
 
 impl Gfid {
     /// Validates an external GFID for a device supporting `total_vfs` VFs.
-    #[expect(dead_code)]
     pub(super) fn new(gfid: u32, total_vfs: NonZero<u16>) -> Result<Self> {
         let gfid = u16::try_from(gfid).map_err(|_| EINVAL)?;
         let gfid = NonZero::new(gfid).ok_or(EINVAL)?;
@@ -161,6 +168,7 @@ struct VgpuInstance<'block, 'res> {
     vram_slot: VgpuVramSlot<'block>,
     chids: ChannelIdReservation<'res>,
     ceutils: Option<CeUtils>,
+    active: bool,
     needs_teardown: bool,
     /// An uncertain or failed operation retains resources until device removal.
     failure: Option<Error>,
@@ -206,6 +214,7 @@ impl<'res> VgpuInstance<'_, 'res> {
         self.configure_plugin(dev)?;
         set_plugin_bme(dev, &mut self.plugin_rpc, true)?;
 
+        self.active = true;
         Ok(())
     }
 
@@ -238,6 +247,29 @@ impl<'res> VgpuInstance<'_, 'res> {
         })();
         if let Err(error) = result {
             self.failure = Some(error);
+        }
+        result
+    }
+
+    fn reset(&mut self, vgpu: &VgpuManagerInner<'res>) -> Result {
+        if self.failure.is_some() || !self.active {
+            return Err(EBUSY);
+        }
+
+        let result = (|| {
+            reset_plugin(vgpu.dev, &mut self.plugin_rpc)?;
+            self.ceutils.as_ref().ok_or(EINVAL)?.scrub_guest_fb(
+                vgpu.dev,
+                vgpu.cmdq,
+                vgpu.bar_user,
+                vgpu.mm,
+                &self.vram_slot.fbmem,
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.failure = Some(error);
+            self.active = false;
         }
         result
     }
@@ -315,6 +347,7 @@ impl<'res> VgpuInstance<'_, 'res> {
             send_shutdown(dev, cmdq, self.gfid)?;
             dev_dbg!(dev, "shutdown: gfid={} stopped\n", self.gfid.get());
         }
+        self.active = false;
         Ok(())
     }
 }
@@ -327,7 +360,6 @@ pub(super) struct InstanceInfo {
     vm_pid: u32,
 }
 
-#[expect(dead_code)]
 impl InstanceInfo {
     pub(super) fn new(gfid: Gfid, dbdf: Dbdf, properties: &VgpuProperties, vm_pid: u32) -> Self {
         Self {
@@ -339,17 +371,18 @@ impl InstanceInfo {
     }
 }
 
-/// Instance registry and cached VRAM pool for one physical GPU.
+/// Cached VRAM pool and count of lifecycle calls using it on one physical GPU.
 pub(super) struct VgpuInstances<'a> {
-    pool: Option<Pin<KBox<VgpuInstancePool<'a>>>>,
+    pool: Option<Arc<VgpuInstancePool<'a>>>,
+    in_flight: usize,
 }
 
 /// Instances borrow the pool, and are destroyed before its backing allocation.
 #[pin_data]
 struct VgpuInstancePool<'a> {
-    // Preserve the pool lifetime when inserting new borrowed regions into the registry.
+    #[pin]
     #[uses('pool: invariant)]
-    registry: InstanceRegistry<'pool, 'a>,
+    registry: Mutex<InstanceRegistry<'pool, 'a>>,
     #[pin]
     pool: VgpuVramSlotPool,
 }
@@ -359,167 +392,202 @@ impl<'a> VgpuInstancePool<'a> {
         let pool = VgpuVramSlotPool::new(mm, layout);
         try_pin_init!(Self {
             pool <- pool,
-            registry: InstanceRegistry {
-                instances: KVec::new(),
-                pool: pool.get_ref(),
-            },
+            registry <- new_mutex!(
+                InstanceRegistry {
+                    instances: KVec::new(),
+                    pool: pool.get_ref(),
+                },
+                "nova-core::vgpu-registry",
+            ),
+        })
+    }
+
+    fn with_registry_ref<R>(
+        this: &Arc<Self>,
+        f: impl for<'pool> FnOnce(&Mutex<InstanceRegistry<'pool, 'a>>) -> R,
+    ) -> R {
+        // SAFETY: The allocation owned by a kernel `Arc` is always pinned.
+        let this = unsafe { Pin::new_unchecked(&**this) };
+        this.with_project_ref(|this| f(this.registry.get_ref()))
+    }
+}
+
+impl<'a> VgpuInstances<'a> {
+    pub(super) const fn new() -> Self {
+        Self {
+            pool: None,
+            in_flight: 0,
+        }
+    }
+
+    fn select_pool(&mut self, vgpu: &VgpuManagerInner<'a>, layout: VgpuVramLayout) -> Result {
+        if let Some(pool) = self.pool.as_ref() {
+            if pool.pool.matches_layout(&layout) {
+                return Ok(());
+            }
+            if self.in_flight != 0
+                || VgpuInstancePool::with_registry_ref(pool, |registry| {
+                    !registry.lock().instances.is_empty()
+                })
+            {
+                return Err(EBUSY);
+            }
+        }
+
+        // Release the old fixed-range reservation before allocating a different layout.
+        self.pool = None;
+        self.pool = Some(Arc::pin_init(
+            VgpuInstancePool::new(vgpu.mm, layout),
+            GFP_KERNEL,
+        )?);
+        Ok(())
+    }
+}
+
+/// Resources claimed under the registry lock before beginning hardware setup.
+struct ReservedInstance<'pool, 'res> {
+    info: InstanceInfo,
+    vram_slot: VgpuVramSlot<'pool>,
+    chids: ChannelIdReservation<'res>,
+}
+
+impl<'pool, 'res> ReservedInstance<'pool, 'res> {
+    fn map(self, vgpu: &VgpuManagerInner<'res>) -> Result<VgpuInstance<'pool, 'res>> {
+        let Self {
+            info,
+            vram_slot,
+            chids,
+        } = self;
+        let comm = CommBufferRegion::new(vgpu.bar_user, vgpu.mm, &vram_slot.mgmt_heap)?;
+
+        Ok(VgpuInstance {
+            gfid: info.gfid,
+            dbdf: info.dbdf,
+            vgpu_type: info.vgpu_type,
+            vm_pid: info.vm_pid,
+            num_plugin_channels: PLUGIN_CHANNELS_PER_ENGINE,
+            plugin_rpc: PluginRpc::new(comm, vgpu.bar, info.gfid),
+            vram_slot,
+            chids,
+            ceutils: None,
+            active: false,
+            needs_teardown: false,
+            failure: None,
         })
     }
 }
 
-#[expect(dead_code)]
-impl<'a> VgpuInstances<'a> {
-    pub(super) const fn new() -> Self {
-        Self { pool: None }
-    }
+type InstanceHandle<'pool, 'res> = Arc<Mutex<Option<VgpuInstance<'pool, 'res>>>>;
 
-    fn create_instance(&mut self, vgpu: &VgpuManagerInner<'a>, info: InstanceInfo) -> Result {
-        let layout = VgpuVramLayout::new(
-            info.vgpu_type.vgpu_type_id,
-            info.vgpu_type.max_instance,
-            info.vgpu_type.fb_length,
-            info.vgpu_type.gsp_heap_size,
-            vgpu.vmmu_segment_size,
-        )?;
-        let replace = match self.pool.as_ref() {
-            Some(pool) => pool.as_ref().with_project_ref(|this| {
-                if this.pool.matches_layout(&layout) {
-                    Ok(false)
-                } else if this.registry.instances.is_empty() {
-                    Ok(true)
-                } else {
-                    Err(EBUSY)
-                }
-            })?,
-            None => true,
-        };
-        if replace {
-            // Release the old reservation only after all its borrowers are gone.
-            self.pool = None;
-            self.pool = Some(KBox::pin_init(
-                VgpuInstancePool::new(vgpu.mm, layout),
-                GFP_KERNEL,
-            )?);
-        }
-        self.pool
-            .as_mut()
-            .ok_or(EIO)?
-            .as_mut()
-            .with_project(|this| this.registry.create_instance(vgpu, info))
-    }
-
-    fn destroy_instance(&mut self, vgpu: &VgpuManagerInner<'a>, gfid: Gfid) -> Result {
-        self.pool
-            .as_mut()
-            .ok_or(ENOENT)?
-            .as_mut()
-            .with_project(|this| this.registry.destroy_instance(vgpu, gfid))
-    }
-
-    pub(super) fn release_all(&mut self, vgpu: &VgpuManagerInner<'a>) {
-        if let Some(pool) = self.pool.as_mut() {
-            pool.as_mut()
-                .with_project(|this| this.registry.release_all(vgpu));
-        }
-    }
+/// Keys and reservations visible while the VF is busy with a lifecycle operation.
+struct InstanceEntry<'pool, 'res> {
+    gfid: Gfid,
+    dbdf: Dbdf,
+    type_id: u32,
+    slot_index: u32,
+    handle: InstanceHandle<'pool, 'res>,
 }
 
 /// Registry of instances borrowing one layout's pool.
 struct InstanceRegistry<'pool, 'res> {
-    instances: KVec<VgpuInstance<'pool, 'res>>,
+    instances: KVec<InstanceEntry<'pool, 'res>>,
     pool: &'pool VgpuVramSlotPool,
 }
 
 impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
     fn alloc_vram_slot(&self) -> Result<VgpuVramSlot<'pool>> {
         let index = (0..self.pool.max_slots())
-            .find(|i| !self.instances.iter().any(|inst| inst.vram_slot.index == *i))
+            .find(|i| !self.instances.iter().any(|entry| entry.slot_index == *i))
             .ok_or(ENOSPC)?;
         self.pool.slot(index)
     }
 
-    /// Creates and returns a [`VgpuInstance`].
-    fn allocate_instance(
+    fn reserve_instance(
         &mut self,
         vgpu: &VgpuManagerInner<'res>,
         info: InstanceInfo,
-    ) -> Result<VgpuInstance<'pool, 'res>> {
-        let InstanceInfo {
-            gfid,
-            dbdf,
-            vgpu_type,
-            vm_pid,
-        } = info;
-
+        handle: InstanceHandle<'pool, 'res>,
+    ) -> Result<ReservedInstance<'pool, 'res>> {
+        let gfid = info.gfid;
+        let dbdf = info.dbdf;
+        let type_id = info.vgpu_type.vgpu_type_id;
+        let max_instance = info.vgpu_type.max_instance;
         let instance_exists = self
             .instances
             .iter()
-            .any(|instance| instance.gfid == gfid || instance.dbdf == dbdf);
+            .any(|entry| entry.gfid == gfid || entry.dbdf == dbdf);
         if instance_exists {
             return Err(EEXIST);
         }
 
-        let type_id = vgpu_type.vgpu_type_id;
         let num_type_instances = self
             .instances
             .iter()
-            .filter(|instance| instance.vgpu_type.vgpu_type_id == type_id)
+            .filter(|entry| entry.type_id == type_id)
             .count();
-        if num_type_instances >= usize::from_safe_cast(vgpu_type.max_instance) {
+        if num_type_instances >= usize::from_safe_cast(max_instance) {
             return Err(ENOSPC);
         }
 
         let channels_per_instance = vgpu
             .total_channels
-            .checked_div(vgpu_type.max_instance)
+            .checked_div(max_instance)
             .map(usize::from_safe_cast)
             .and_then(NonZeroUsize::new)
             .ok_or(EINVAL)?;
         if channels_per_instance <= cv!(1) {
             return Err(EINVAL);
         }
+
         let chids = vgpu
             .chid_pool
             .reserve_ids(channels_per_instance, Alignment::SZ_1)?;
-
         let vram_slot = self.alloc_vram_slot()?;
-        let comm = CommBufferRegion::new(vgpu.bar_user, vgpu.mm, &vram_slot.mgmt_heap)?;
+        self.instances.push(
+            InstanceEntry {
+                gfid,
+                dbdf,
+                type_id,
+                slot_index: vram_slot.index,
+                handle,
+            },
+            GFP_KERNEL,
+        )?;
 
-        Ok(VgpuInstance {
-            gfid,
-            dbdf,
-            vgpu_type,
-            vm_pid,
-            num_plugin_channels: PLUGIN_CHANNELS_PER_ENGINE,
-            plugin_rpc: PluginRpc::new(comm, vgpu.bar, gfid),
+        Ok(ReservedInstance {
+            info,
             vram_slot,
             chids,
-            ceutils: None,
-            needs_teardown: false,
-            failure: None,
         })
     }
 
-    /// Remove an instance only after firmware and mapping teardown have succeeded.
-    fn destroy_instance(&mut self, vgpu: &VgpuManagerInner<'res>, gfid: Gfid) -> Result {
-        let instance_index = self
+    fn lookup(&self, gfid: Gfid) -> Result<InstanceHandle<'pool, 'res>> {
+        self.instances
+            .iter()
+            .find(|entry| entry.gfid == gfid)
+            .map(|entry| entry.handle.clone())
+            .ok_or(ENOENT)
+    }
+
+    fn remove(&mut self, gfid: Gfid) -> Result {
+        let index = self
             .instances
             .iter()
-            .position(|instance| instance.gfid == gfid)
+            .position(|entry| entry.gfid == gfid)
             .ok_or(ENOENT)?;
-        let instance = self.instances.get_mut(instance_index).ok_or(EIO)?;
-        instance.teardown(vgpu)?;
-
-        let instance = self.instances.remove(instance_index).map_err(|_| EIO)?;
-        drop(instance);
+        self.instances.remove(index).map_err(|_| EIO)?;
         Ok(())
     }
 
     /// Release the registry while the manager's MM and firmware dependencies remain available.
-    pub(super) fn release_all(&mut self, vgpu: &VgpuManagerInner<'res>) {
-        for instance in &mut self.instances {
-            // Failed operations retain their resources until this final device removal.
-            // Do not resubmit commands whose firmware outcome was uncertain.
+    fn release_all(registry: &Mutex<Self>, vgpu: &VgpuManagerInner<'res>) {
+        let mut instances = core::mem::take(&mut registry.lock().instances);
+        for entry in &instances {
+            let mut state = entry.handle.lock();
+            let Some(instance) = Option::as_mut(&mut state) else {
+                continue;
+            };
+            // Failed operations may still own hardware resources. Do not retry them.
             if instance.failure.is_none() {
                 if let Err(error) = instance.teardown(vgpu) {
                     dev_err!(
@@ -531,48 +599,119 @@ impl<'pool, 'res> InstanceRegistry<'pool, 'res> {
                 }
             }
         }
-        self.instances.clear();
-    }
-
-    /// Allocate, register, and activate a vGPU instance.
-    ///
-    /// Keep the registry locked through creation or rollback so duplicate checks and
-    /// type limits remain stable. MM and BAR-user locks are acquired only within
-    /// individual memory operations, in that order.
-    fn create_instance(&mut self, vgpu: &VgpuManagerInner<'res>, info: InstanceInfo) -> Result {
-        // Reserve capacity before acquiring resources so registration cannot allocate.
-        self.instances.reserve(1, GFP_KERNEL)?;
-
-        let mut instance = self.allocate_instance(vgpu, info)?;
-        let result = instance
-            .initialize(vgpu)
-            .and_then(|()| instance.activate(vgpu));
-
-        if result.is_err() {
-            match instance.teardown(vgpu) {
-                // Firmware owns nothing anymore; drop the instance to release its resources.
-                Ok(()) => return result,
-                Err(error) => dev_err!(
-                    vgpu.dev,
-                    "vGPU creation could not release gfid={}: {:?}; resources retained\n",
-                    instance.gfid.get(),
-                    error,
-                ),
-            }
-        }
-
-        // Register live instances, and failed ones whose resources firmware may still own.
-        self.instances
-            .push_within_capacity(instance)
-            .map_err(|_| EIO)?;
-
-        result
+        instances.clear();
     }
 }
 
-impl VgpuManagerInner<'_> {
-    #[expect(dead_code)]
+impl VgpuManager<'_> {
+    /// Allocate, register, and activate a vGPU instance.
+    pub(super) fn create_instance(&self, info: InstanceInfo) -> Result {
+        self.with_inner(|inner| inner.create_instance(info))
+    }
+
+    pub(super) fn close_instance(&self, gfid: Gfid) -> Result {
+        self.with_inner(|inner| inner.close_instance(gfid))
+    }
+
+    pub(super) fn reset_instance(&self, gfid: Gfid) -> Result {
+        self.with_inner(|inner| inner.reset_instance(gfid))
+    }
+}
+
+impl<'res> VgpuManagerInner<'res> {
+    fn with_instance_registry(
+        &self,
+        layout: Option<VgpuVramLayout>,
+        f: impl for<'pool> FnOnce(&Mutex<InstanceRegistry<'pool, 'res>>) -> Result,
+    ) -> Result {
+        let pool = {
+            let mut instances = self.instances.lock();
+            if let Some(layout) = layout {
+                instances.select_pool(self, layout)?;
+            }
+            let pool = instances.pool.as_ref().ok_or(ENOENT)?.clone();
+            instances.in_flight += 1;
+            ScopeGuard::new_with_data(pool, |pool| {
+                // Drop this reference before allowing the cache to replace the pool.
+                drop(pool);
+                self.instances.lock().in_flight -= 1;
+            })
+        };
+        VgpuInstancePool::with_registry_ref(&pool, f)
+    }
+
     fn create_instance(&self, info: InstanceInfo) -> Result {
-        self.instances.lock().create_instance(self, info)
+        let layout = VgpuVramLayout::new(
+            info.vgpu_type.vgpu_type_id,
+            info.vgpu_type.max_instance,
+            info.vgpu_type.fb_length,
+            info.vgpu_type.gsp_heap_size,
+            self.vmmu_segment_size,
+        )?;
+        self.with_instance_registry(Some(layout), |registry| {
+            let gfid = info.gfid;
+            let handle = Arc::pin_init(new_mutex!(None, "nova-core::vgpu-instance"), GFP_KERNEL)?;
+            // Lock before publishing the entry, so same-VF requests wait for creation to finish.
+            let mut state = handle.lock();
+            let reservation = registry
+                .lock()
+                .reserve_instance(self, info, handle.clone())?;
+            let result = reservation.map(self).and_then(|mut instance| {
+                let result = instance
+                    .initialize(self)
+                    .and_then(|()| instance.activate(self));
+
+                if result.is_err() {
+                    match instance.teardown(self) {
+                        Ok(()) => return result,
+                        Err(error) => dev_err!(
+                            self.dev,
+                            "vGPU creation could not release gfid={}: {:?}; resources retained\n",
+                            gfid.get(),
+                            error,
+                        ),
+                    }
+                }
+
+                *state = Some(instance);
+                result
+            });
+
+            // Keep the entry empty for any caller holding a cloned handle after rollback.
+            if state.is_none() {
+                drop(state);
+                registry.lock().remove(gfid)?;
+            }
+            result
+        })
+    }
+
+    fn close_instance(&self, gfid: Gfid) -> Result {
+        self.with_instance_registry(None, |registry| {
+            let handle = registry.lock().lookup(gfid)?;
+            let mut state = handle.lock();
+            Option::as_mut(&mut state).ok_or(ENOENT)?.teardown(self)?;
+            *state = None;
+            drop(state);
+            registry.lock().remove(gfid)
+        })
+    }
+
+    fn reset_instance(&self, gfid: Gfid) -> Result {
+        self.with_instance_registry(None, |registry| {
+            let handle = registry.lock().lookup(gfid)?;
+            let mut state = handle.lock();
+            Option::as_mut(&mut state).ok_or(ENOENT)?.reset(self)
+        })
+    }
+
+    pub(super) fn release_instances(&self) {
+        // VF callbacks borrow the manager and have finished by the time its destructor runs.
+        let pool = self.instances.lock().pool.take();
+        if let Some(pool) = pool {
+            VgpuInstancePool::with_registry_ref(&pool, |registry| {
+                InstanceRegistry::release_all(registry, self);
+            });
+        }
     }
 }

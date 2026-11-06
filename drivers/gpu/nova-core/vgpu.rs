@@ -42,6 +42,8 @@ mod gsp_plugin_rpc;
 mod hal;
 mod instance;
 mod scrubber;
+#[cfg_attr(not(CONFIG_PCI_IOV), expect(dead_code, unreachable_pub))]
+pub(crate) mod vgpu_api;
 mod vram;
 
 bitfield! {
@@ -187,6 +189,6 @@ impl<'gpu> VgpuManager<'gpu> {
 #[pinned_drop]
 impl PinnedDrop for VgpuManagerInner<'_> {
     fn drop(self: Pin<&mut Self>) {
-        self.instances.lock().release_all(&self);
+        self.release_instances();
     }
 }

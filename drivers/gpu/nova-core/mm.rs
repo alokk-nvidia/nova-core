@@ -104,7 +104,6 @@ impl<'gpu> GpuMm<'gpu> {
     }
 
     /// Creates an initializer for an exact byte range relative to the buddy allocator's base.
-    #[expect(dead_code)]
     pub(crate) fn alloc_vram_range(
         &self,
         range: ops::Range<u64>,

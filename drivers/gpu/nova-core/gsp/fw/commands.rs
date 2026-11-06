@@ -536,6 +536,11 @@ impl GspInitResponse {
     pub(crate) fn bar1_pde_base(&self) -> u64 {
         self.bar1_pde_base
     }
+
+    /// Returns the VMMU segment size in bytes, or zero if omitted by firmware.
+    pub(crate) fn vmmu_segment_size(&self) -> u64 {
+        self.vmmu_segment_size
+    }
 }
 
 nvkv_decode! {

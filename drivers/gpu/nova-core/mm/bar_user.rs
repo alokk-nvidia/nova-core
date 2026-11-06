@@ -215,7 +215,6 @@ impl<'reg> FailedBarUnmap<'_, 'reg> {
     }
 }
 
-#[expect(dead_code)]
 impl<'res, 'reg> BarMapping<'res, 'reg> {
     /// Maps `region`, which must start and end on a page boundary.
     pub(crate) fn new(

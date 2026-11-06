@@ -91,21 +91,13 @@ impl<'gsp> super::Gsp<'gsp> {
         let bootloader_app_version = gsp_fw.bootloader.app_version;
         let static_info = self
             .cmdq
-            .send_gmc_command(
-                GspInit::new(
-                    pdev,
-                    chipset,
-                    ctx.timer.sys_timer_offset_ns,
-                    ctx.vgpu.state(),
-                )?,
-                |event| {
-                    ctx.try_handle_load_exec_event(libos_dma_address, bootloader_app_version, event)
-                        .unwrap_or_else(|| {
-                            event.log(dev);
-                            Ok(())
-                        })
-                },
-            )?
+            .send_gmc_command(GspInit::new(ctx)?, |event| {
+                ctx.try_handle_load_exec_event(libos_dma_address, bootloader_app_version, event)
+                    .unwrap_or_else(|| {
+                        event.log(dev);
+                        Ok(())
+                    })
+            })?
             .map_err(|status| {
                 dev_err!(dev, "GSP_INIT failed with status {:#x}\n", status);
                 EIO

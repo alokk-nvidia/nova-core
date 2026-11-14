@@ -66,8 +66,8 @@ use crate::{
 use super::regs;
 
 /// Marker type representing the absence of a reply for a command. Commands using this as their
-/// reply type are sent using [`Cmdq::send_gmc_command_no_wait`] or
-/// [`Cmdq::send_rpc_command_no_wait`].
+/// reply type are sent using [`Cmdq::send_gmc_command_no_wait`],
+/// [`Cmdq::send_rpc_command_no_wait`], or [`Cmdq::send_gmc_command_await_event`].
 pub(crate) struct NoReply;
 
 /// Trait implemented by types that can be sent as a single command queue element.

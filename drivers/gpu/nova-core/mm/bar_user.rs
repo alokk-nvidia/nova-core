@@ -27,6 +27,7 @@ use crate::{
         vram::VramRegion,
         GpuMm,
         Pfn,
+        SharedGpuMm,
         Vfn,
         VirtualAddress,
         VramAddress,
@@ -177,7 +178,7 @@ impl Drop for BarUserAccess<'_> {
 /// Resources required to access and tear down one BAR1 mapping.
 struct BarMappingResources<'res, 'reg> {
     access: BarUserAccess<'res>,
-    mm: &'res Mutex<GpuMm<'res>>,
+    mm: &'res SharedGpuMm<'res>,
     region: VramRegion<'reg>,
 }
 
@@ -216,7 +217,7 @@ impl<'res, 'reg> BarMapping<'res, 'reg> {
     /// Maps `region`, which must start and end on a page boundary.
     pub(crate) fn new(
         bar_user: &'res BarUser<'res>,
-        mm: &'res Mutex<GpuMm<'res>>,
+        mm: &'res SharedGpuMm<'res>,
         region: VramRegion<'reg>,
         writable: bool,
     ) -> Result<Self> {
@@ -237,7 +238,7 @@ impl<'res, 'reg> BarMapping<'res, 'reg> {
             pfns.push(Pfn::from(VramAddress::from_raw(address)), GFP_KERNEL)?;
         }
 
-        let access = bar_user.map(&mut mm.lock(), &pfns, writable)?;
+        let access = mm.with_locked(|mm| bar_user.map(mm, &pfns, writable))?;
 
         Ok(Self {
             inner: ScopeGuard::new_with_data(
@@ -265,14 +266,14 @@ impl<'res, 'reg> BarMapping<'res, 'reg> {
     /// and prevents automatic cleanup from retrying the operation.
     pub(crate) fn unmap(self) -> Result<VramRegion<'reg>, FailedBarUnmap<'res, 'reg>> {
         let mut resources = self.inner.dismiss();
-        match resources.access.unmap(&mut resources.mm.lock()) {
+        match resources.mm.with_locked(|mm| resources.access.unmap(mm)) {
             Ok(()) => Ok(resources.region),
             Err(error) => Err(FailedBarUnmap { resources, error }),
         }
     }
 
     fn unmap_on_drop(mut resources: BarMappingResources<'res, 'reg>) {
-        if let Err(error) = resources.access.unmap(&mut resources.mm.lock()) {
+        if let Err(error) = resources.mm.with_locked(|mm| resources.access.unmap(mm)) {
             kernel::pr_err!("failed to unmap BAR1 region: {:?}\n", error);
         }
     }

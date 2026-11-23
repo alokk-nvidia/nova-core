@@ -605,15 +605,16 @@ impl<'gpu> Gpu<'gpu> {
             },
 
             vgpu: {
-                let info = &gsp_resources.get_ref().boot_result.static_info;
                 match gsp_resources.vgpu_state {
                     VgpuState::Disabled => None,
                     VgpuState::Enabled { .. } => Some(KBox::pin_init(
                         VgpuManager::new(
+                            dev,
+                            &gsp_resources.get_ref().gsp.cmdq,
+                            bar_user.get_ref(),
                             mm.get_ref(),
                             chid_pool.get_ref(),
-                            info.fifo_engine_list(),
-                            info.vmmu_segment_size,
+                            &gsp_resources.get_ref().boot_result.static_info,
                             cv!(TOTAL_CHANNELS.get()),
                         ),
                         GFP_KERNEL,

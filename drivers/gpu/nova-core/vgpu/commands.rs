@@ -8,13 +8,20 @@
 
 use core::convert::Infallible;
 
-use kernel::prelude::*;
+use kernel::{
+    device,
+    prelude::*,
+    time::Delta,
+    transmute::AsBytes, //
+};
 
 use crate::{
     gsp::{
         cmdq::{
             gmc::{
+                CommandPayload,
                 CommandToGsp,
+                GmcSendError,
                 MessageFromGsp,
                 MessagePayload, //
             },
@@ -120,4 +127,81 @@ impl MessageFromGsp for KBox<VgpuProperties> {
 
         Ok(properties)
     }
+}
+
+/// The `BOOTLOAD_GSP_VGPU_PLUGIN_TASK` command, which carries NVKV-encoded parameters.
+struct BootloadPluginTask<'a>(&'a [u64]);
+
+impl CommandToGsp for BootloadPluginTask<'_> {
+    const COMMAND: GmcCommandId = GmcCommandId::BootloadGspVgpuPluginTask;
+    type Command = ();
+    type Reply = ();
+    const MAX_REPLY_SIZE: u32 = 0;
+    const COMPLETION_TIMEOUT: Delta = Delta::from_secs(10);
+    type InitError = Infallible;
+
+    fn init(&self) -> impl Init<Self::Command, Self::InitError> {
+        pin_init::init_zeroed()
+    }
+
+    fn variable_payload_len(&self) -> usize {
+        size_of_val(self.0)
+    }
+
+    fn init_variable_payload(&self, dst: &mut CommandPayload<'_>) -> Result {
+        dst.write_all(AsBytes::as_bytes(self.0))
+    }
+}
+
+/// Whether a failed BOOTLOAD may have started the plugin.
+pub(super) enum BootloadError {
+    /// BOOTLOAD failed before publication or firmware rejected it before starting the plugin.
+    NotOwned(Error),
+    /// The plugin may have started despite the failure.
+    MayOwn(Error),
+}
+
+impl BootloadError {
+    fn from_firmware_status(status: u32) -> Self {
+        // NV_STATUS values from nvstatuscodes.h.
+        const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+        const NV_ERR_NO_MEMORY: u32 = 0x51;
+        const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
+
+        match status {
+            // These failures occur before firmware attempts to start the plugin task.
+            NV_ERR_INVALID_ARGUMENT | NV_ERR_NO_MEMORY | NV_ERR_NOT_SUPPORTED => {
+                Self::NotOwned(EIO)
+            }
+            // Firmware can report timeout or a generic failure after attempting startup.
+            _ => Self::MayOwn(EIO),
+        }
+    }
+
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::NotOwned(error) | Self::MayOwn(error) => error,
+        }
+    }
+}
+
+/// Send BOOTLOAD and report whether firmware may have started the plugin.
+pub(super) fn send_bootload(
+    dev: &device::Device,
+    cmdq: &Cmdq<'_>,
+    payload: &[u64],
+) -> core::result::Result<(), BootloadError> {
+    cmdq.send_gmc_command_with_error_stage(BootloadPluginTask(payload), |_| Ok(()))
+        .map_err(|error| match error {
+            GmcSendError::NotSent(error) => BootloadError::NotOwned(error),
+            GmcSendError::ReplyFailed(error) => BootloadError::MayOwn(error),
+        })?
+        .map_err(|status| {
+            dev_dbg!(
+                dev,
+                "GSP vGPU plugin BOOTLOAD failed: status={:#x}\n",
+                status
+            );
+            BootloadError::from_firmware_status(status)
+        })
 }

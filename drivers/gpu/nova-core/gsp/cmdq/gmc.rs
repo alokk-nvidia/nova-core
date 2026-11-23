@@ -308,6 +308,14 @@ impl<'a> GmcMessage<'a> {
     }
 }
 
+/// A failure in the transport of a synchronous GMC command.
+pub(crate) enum GmcSendError {
+    /// The command failed before it was published to the GSP.
+    NotSent(Error),
+    /// The command was published, but waiting for its reply failed.
+    ReplyFailed(Error),
+}
+
 impl Cmdq<'_> {
     /// Sends `command` to the GSP and waits for the reply.
     ///
@@ -346,10 +354,32 @@ impl Cmdq<'_> {
         Error: From<C::InitError>,
         Error: From<<C::Reply as MessageFromGsp>::InitError>,
     {
-        self.with_inner_locked(|inner| {
-            let seq = inner.send_gmc_command(command)?;
+        self.send_gmc_command_with_error_stage(command, on_event)
+            .map_err(|error| match error {
+                GmcSendError::NotSent(error) | GmcSendError::ReplyFailed(error) => error,
+            })
+    }
 
-            inner.await_gmc_reply::<C>(seq, on_event)
+    /// Like [`Self::send_gmc_command`], with the stage of any transport error.
+    pub(crate) fn send_gmc_command_with_error_stage<C>(
+        &self,
+        command: C,
+        on_event: impl Fn(&GmcMessage<'_>) -> Result,
+    ) -> Result<Result<C::Reply, u32>, GmcSendError>
+    where
+        C: CommandToGsp,
+        C::Reply: MessageFromGsp,
+        Error: From<C::InitError>,
+        Error: From<<C::Reply as MessageFromGsp>::InitError>,
+    {
+        self.with_inner_locked(|inner| {
+            let seq = inner
+                .send_gmc_command(command)
+                .map_err(GmcSendError::NotSent)?;
+
+            inner
+                .await_gmc_reply::<C>(seq, on_event)
+                .map_err(GmcSendError::ReplyFailed)
         })
     }
 

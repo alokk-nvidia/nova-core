@@ -10,6 +10,7 @@ use kernel::{
         io_project,
         io_read,
         io_write,
+        Io,
         Mmio, //
     },
     num::casts::FromSafeCast,
@@ -157,6 +158,26 @@ impl<'pool, 'res> CommBufferRegion<'pool, 'res> {
                 fw::VGPU_CPU_GSP_KERNEL_TASK_LOG_BUFF_REGION_SIZE,
             )?,
         })
+    }
+
+    /// Clear the boot-ready marker and shared RPC state before starting the plugin.
+    pub(super) fn clear_plugin_ready(&self) -> Result {
+        const CONTROL_SIZE: usize = size_of::<RawControlRegion>();
+        const RESPONSE_SIZE: usize = size_of::<RawResponseRegion>();
+        static ZERO_CONTROL: [u8; CONTROL_SIZE] = [0; CONTROL_SIZE];
+        static ZERO_RESPONSE: [u8; RESPONSE_SIZE] = [0; RESPONSE_SIZE];
+
+        let comm = self.view()?;
+        let control = io_project!(comm, .control.buf);
+        let response = io_project!(comm, .response.buf);
+
+        io_project!(control, [try: ..CONTROL_SIZE]).copy_from_slice(&ZERO_CONTROL);
+        io_project!(response, [try: ..RESPONSE_SIZE]).copy_from_slice(&ZERO_RESPONSE);
+
+        // Complete the posted BAR1 writes before starting the plugin.
+        let _ = io_read!(comm, .control.__bindgen_anon_1.message_seq_num);
+
+        Ok(())
     }
 
     /// Return whether firmware has published the plugin boot marker.

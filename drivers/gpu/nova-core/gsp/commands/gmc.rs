@@ -58,6 +58,9 @@ impl GspInit {
     /// # Errors
     ///
     /// - `ENOMEM` if the request or the encoder buffer cannot be allocated.
+    /// - `ENODEV` if vGPU is enabled but the SR-IOV extended capability is absent.
+    /// - `EINVAL` if vGPU is enabled and extended PCI configuration space is unavailable, the
+    ///   SR-IOV register layout is invalid, or the required VF BARs cannot be decoded.
     pub(crate) fn new(
         pdev: &pci::Device<device::Bound>,
         chipset: Chipset,

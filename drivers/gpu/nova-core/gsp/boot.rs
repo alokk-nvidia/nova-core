@@ -99,7 +99,11 @@ impl<'gsp> super::Gsp<'gsp> {
                     ctx.vgpu.state(),
                 )?,
                 |event| {
-                    ctx.handle_load_exec_event(libos_dma_address, bootloader_app_version, event)
+                    ctx.try_handle_load_exec_event(libos_dma_address, bootloader_app_version, event)
+                        .unwrap_or_else(|| {
+                            event.log(dev);
+                            Ok(())
+                        })
                 },
             )?
             .map_err(|status| {

@@ -120,7 +120,7 @@ fn resume_gsp_rm(
 }
 
 impl GspBootContext<'_, '_> {
-    /// Runs the handler of the load-and-execute event `event`.
+    /// Runs the handler of `event` if it is a load-and-execute event, or returns `None` otherwise.
     ///
     /// The command ID of `event` selects the handler, and the payload of `event`
     /// holds the parameters of that handler. Each handler is followed by
@@ -129,20 +129,19 @@ impl GspBootContext<'_, '_> {
     ///
     /// # Errors
     ///
-    /// - `EINVAL` if the command ID of `event` is not that of a load-and-execute
-    ///   event, or if the payload of `event` is shorter than the parameters of
+    /// - `EINVAL` if the payload of `event` is shorter than the parameters of
     ///   the handler.
     /// - `EIO` if the binary did not start or reported a non-zero status in
     ///   `MAILBOX0`.
     ///
     /// Errors from the handlers and from the resume of GSP-RM are propagated
     /// as-is.
-    pub(super) fn handle_load_exec_event(
+    pub(super) fn try_handle_load_exec_event(
         &self,
         libos_dma_address: DmaAddress,
         bootloader_app_version: u32,
         event: &GmcMessage<'_>,
-    ) -> Result {
+    ) -> Option<Result> {
         let dev = self.dev();
         let command = event.header().command();
         let (slice_1, slice_2) = event.payload();
@@ -159,13 +158,10 @@ impl GspBootContext<'_, '_> {
                 HsBinaryParams::read(&mut payload)
                     .and_then(|params| self.handle_hs_binary(&params)),
             ),
-            _ => {
-                dev_err!(dev, "Not a load-and-execute event: {:?}\n", command);
-                return Err(EINVAL);
-            }
+            _ => return None,
         };
 
-        result
+        let result = result
             .and_then(|mbox0| match mbox0 {
                 FLCN_OK => {
                     dev_dbg!(dev, "Binary of load-and-execute event {:?} succeeded\n", id);
@@ -198,7 +194,9 @@ impl GspBootContext<'_, '_> {
             })
             .inspect_err(|e| {
                 dev_err!(dev, "Load-and-execute event {:?} failed: {:?}\n", id, e);
-            })
+            });
+
+        Some(result)
     }
 
     /// Waits until GSP-RM has suspended the RISC-V core, and then resets the GSP

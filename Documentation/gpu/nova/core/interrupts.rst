@@ -581,16 +581,16 @@ reply or an unsolicited event:
 
 GMC replies match on command ID and sequence number, and GMC events arriving
 during a wait go to the caller's handler; unclaimed replies and unknown command
-IDs are logged at warning level, and other GMC events are dropped.
+IDs are logged at warning level, and other GMC events are dropped. Elements of
+unsupported NVDM types are also logged at warning level and dropped.
 
 A command's reply must carry the RPC sequence number that nova-core wrote into
 the command, as well as its function code to be considered a reply to that
 command. An unsolicited event answers no command, so a caller awaiting one
 matches on the function code alone.
 
-The read pointer advances past every valid element, whether it matched or was
-an event. An element that fails framing or message-header validation, or
-carries an unsupported NVDM type, stays at the queue head and every later
+The read pointer advances past every element that passes framing and
+message-header validation; otherwise it stays at the queue head and every later
 receive fails with ``EIO`` until the device is reset.
 
 The polling path and the IRQ thread both read the queue under the command-queue

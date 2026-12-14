@@ -189,6 +189,6 @@ impl<'gpu> VgpuManager<'gpu> {
 #[pinned_drop]
 impl PinnedDrop for VgpuManagerInner<'_> {
     fn drop(self: Pin<&mut Self>) {
-        self.instances.lock().release_all(&self);
+        self.release_instances();
     }
 }
